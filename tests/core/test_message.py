@@ -19,7 +19,7 @@ def test_payload_only():
     assert kbus.Message(payload=b"chunk").meta == {}
 
 
-@pytest.mark.parametrize("key", ["id", "kind", "route", "from", "via"])
+@pytest.mark.parametrize("key", ["id", "kind", "route", "from", "via", "connection_id"])
 def test_reserved_meta_keys_are_refused(key):
     with pytest.raises(ValueError):
         kbus.Message(meta={key: "x"})

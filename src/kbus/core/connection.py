@@ -81,6 +81,7 @@ class Connection:
     """Correlates calls and replies, and streams, by id over one transport."""
 
     def __init__(self, transport: Any, limits: Limits) -> None:
+        self.id = uuid.uuid4().hex
         self.handler: Handler | None = None
         # False leaves the grant of an incoming stream to its handler (relays).
         self.grant_streams = True
@@ -120,7 +121,9 @@ class Connection:
             answer = await future
         except asyncio.CancelledError:
             if not self.closed:
-                await self.transport.write(make_message({"id": id, "kind": "cancel"}, b""))
+                # A connection that just dropped must not replace the cancellation.
+                with contextlib.suppress(LinkLost):
+                    await self.transport.write(make_message({"id": id, "kind": "cancel"}, b""))
             raise
         finally:
             del self._pending[id]
@@ -182,6 +185,12 @@ class Connection:
         if not self.closed:
             self._read_task.cancel()
         await self.finish(None)
+
+    def abort(self) -> None:
+        """Drop the transport at once: no closing handshake, nothing to wait for.
+
+        The connection ends as when the other side goes away."""
+        self.transport.abort()
 
     async def wait_closed(self) -> Exception | None:
         """Wait until the connection has ended.

@@ -15,7 +15,7 @@
 
 from typing import Any
 
-RESERVED_KEYS = frozenset({"id", "kind", "route", "from", "via"})
+RESERVED_KEYS = frozenset({"id", "kind", "route", "from", "via", "connection_id"})
 
 
 class Message:

@@ -13,8 +13,10 @@
 # limitations under the License.
 """A named participant connected to a dispatcher."""
 
+import asyncio
+import contextlib
 import copy
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import AbstractAsyncContextManager
 from ssl import SSLContext
 from typing import Any
@@ -26,6 +28,16 @@ from ..limits import Limits
 from ..message import Message, make_message
 from .dispatcher import Dispatcher
 from .expose import RouteProxy
+
+
+@contextlib.contextmanager
+def abort_on_cancel(connection: Connection) -> Iterator[None]:
+    """Drop ``connection`` when the block is cancelled: no wait, nothing left open."""
+    try:
+        yield
+    except asyncio.CancelledError:
+        connection.abort()
+        raise
 
 
 class Member:
@@ -95,7 +107,8 @@ class Member:
         ``ssl`` is the context a ``wss://`` address is verified with; without
         it the system's certificate authorities apply.
         Raises ``Rejected`` for an unknown name, a wrong secret or a name in
-        use, and ``Unreachable`` when the address cannot be reached."""
+        use, and ``Unreachable`` when the address cannot be reached.
+        A cancelled ``connect`` drops its connection: the name stays free."""
         if isinstance(target, Dispatcher):
             connection, other = pipe(self.limits or target.limits, target.limits)
             target.accept(other)
@@ -103,20 +116,23 @@ class Member:
             connection = await connect(target, limits=self.limits, ssl=ssl)
         connection.handler = self.handler if self.dispatcher is None else self.serve
         connection.grant_streams = self.dispatcher is None
-        try:
-            await connection.call(make_message({"hello": self.name, "secret": self.secret}, b""))
-        except Error:
-            await connection.close()
-            raise
+        with abort_on_cancel(connection):
+            try:
+                await connection.call(make_message({"hello": self.name, "secret": self.secret}, b""))
+            except Error:
+                await connection.close()
+                raise
         self.connection = connection
 
     async def close(self) -> None:
         """Say goodbye and wait for the dispatcher to close the connection.
-        Does nothing on a closed connection."""
+        Does nothing on a closed connection. A cancelled ``close`` drops the
+        connection without the goodbye."""
         if self.connected.closed:
             return
-        await self.connected.send(make_message({"bye": self.name}, b""))
-        await self.connected.wait_closed()
+        with abort_on_cancel(self.connected):
+            await self.connected.send(make_message({"bye": self.name}, b""))
+            await self.connected.wait_closed()
 
     async def call(self, route: str, message: Message) -> Message:
         """Call ``route`` with ``message`` and return the reply.

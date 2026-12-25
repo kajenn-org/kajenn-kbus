@@ -138,3 +138,18 @@ async def test_dispatcher_close_closes_attached_links(server, port):
     await dispatcher.close()
     assert not link.reachable
     await asyncio.wait_for(link.wait_unreachable(), 1)
+
+
+async def test_the_identifier_of_a_connection_stays_inside_its_dispatcher(server, laptop):
+    seen = {}
+
+    async def handler(message, reply):
+        seen[message.meta["from"]] = message.meta.get("connection_id")
+        await reply.send(kbus.Message())
+
+    server["kb"].handler = handler
+    laptop["claude"].handler = handler
+    await asyncio.wait_for(laptop["link"].wait_reachable(), 2)
+    await laptop["cli"].call("server:kb.ask", kbus.Message())
+    await server["ops"].call("laptop:claude.notify", kbus.Message())
+    assert seen == {"laptop": None, "server": None}
