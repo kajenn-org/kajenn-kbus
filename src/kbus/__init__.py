@@ -35,7 +35,7 @@ from .limits import Limits
 from .link import Link, LinkAcceptor, Reconnect
 from .message import Message
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 __all__ = [
     "Aborted",
