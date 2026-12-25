@@ -31,6 +31,10 @@ from ..message import Message
 from .connection import Connection
 from .frame import HEADER, FrameCodec
 
+#: Seconds a closing unix socket waits for a peer that does not read; the same
+#: value ``websockets`` uses for its closing handshake.
+CLOSE_TIMEOUT = 10.0
+
 
 class PipeTransport:
     """One end of an in-memory pipe: an inbox, the peer's inbox, own limits.
@@ -62,6 +66,11 @@ class PipeTransport:
     async def close(self) -> None:
         self.closed = True
         self.outbox.put_nowait(None)
+
+    def abort(self) -> None:
+        self.closed = True
+        self.outbox.put_nowait(None)
+        self.inbox.put_nowait(None)
 
 
 def pipe(limits_a: Limits | None = None, limits_b: Limits | None = None) -> tuple[Connection, Connection]:
@@ -106,9 +115,17 @@ class StreamTransport:
         return self.codec.decode(header + body)
 
     async def close(self) -> None:
+        """Close after the peer has read what was written, or after ``CLOSE_TIMEOUT``."""
         self.writer.close()
         with contextlib.suppress(ConnectionError):
-            await self.writer.wait_closed()
+            try:
+                async with asyncio.timeout(CLOSE_TIMEOUT):
+                    await self.writer.wait_closed()
+            except TimeoutError:
+                self.abort()
+
+    def abort(self) -> None:
+        self.writer.transport.abort()
 
 
 class WebSocketTransport:
@@ -138,6 +155,9 @@ class WebSocketTransport:
 
     async def close(self) -> None:
         await self.websocket.close()
+
+    def abort(self) -> None:
+        self.websocket.transport.abort()
 
 
 def ws_options(limits: Limits, ssl: ssl_module.SSLContext | None) -> dict[str, Any]:

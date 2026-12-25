@@ -5,7 +5,7 @@ kbus.core
    :no-members:
 
 .. autoclass:: kbus.core.Connection
-   :members: call, send, open, close, wait_closed, closed
+   :members: call, send, open, close, abort, wait_closed, closed
 
 .. autofunction:: kbus.core.pipe
 

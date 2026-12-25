@@ -53,8 +53,8 @@ kbus.Message(meta={"op": "http", "user": "giovanni"}, payload=b"...")
   empty. kbus copies it, forwards it, never decodes it.
 
 Keys that kbus writes in `meta` and that an application cannot set:
-`id`, `kind`, `route`, `from`, `via`. Every other key belongs to the
-application.
+`id`, `kind`, `route`, `from`, `via`, `connection_id`. Every other key belongs
+to the application.
 
 ### Connection
 
@@ -204,6 +204,33 @@ A member that does not exist → `kbus.NoSuchMember`, immediately.
 application adds to `meta` is application context, not identity. A policy
 that decides who may do what reads `from`.
 
+### One connection of a name
+
+A name can have many connections, one after the other. Each connection has an
+identifier that is never used again. The dispatcher writes it in
+`meta["connection_id"]`, next to `from`. A member cannot set or change it. It
+does not go across a link.
+
+```python
+dispatcher.connection_id("shop")            # the current one, or None
+dispatcher.disconnect("shop", identifier)   # True if that connection was expelled
+```
+
+`disconnect` compares the identifier with the current connection of the name.
+If they differ, it returns `False` and does nothing: a late decision about an
+old connection does not touch the new one. If they are equal, the name is free
+when the method returns. The expelled connection can no longer route a
+message, and its pending calls fail with `LinkLost`. The connection closes in
+the background. If the process does not answer, this can take 10 to 20
+seconds.
+
+The secret of a name can change while the dispatcher runs: write the new value
+in `dispatcher.secrets`. The change applies to the next connections. Use
+`disconnect` to expel the member that connected with the old value.
+
+A cancelled `Member.connect` or `Member.close` drops its connection at once. A
+timeout around them does not leave the name in use.
+
 ### Nested dispatchers
 
 A member may hold a dispatcher for members below it. A route whose next
@@ -239,9 +266,13 @@ async def observe(meta: dict) -> None:
     ...   # included (meta["kind"] == "error"), before it goes on
 
 @dispatcher.on_disconnect
-async def gone(name: str, reason: Exception | None) -> None:
+async def gone(name: str, reason: Exception | None, connection_id: str) -> None:
     ...
 ```
+
+The `connection_id` parameter of an `on_disconnect` hook is optional. The hook
+runs after the connection has ended. A new connection of the same name can be
+admitted before that.
 
 ### Objects as members
 
