@@ -1,6 +1,6 @@
 # Stream benchmark
 
-Version: 0.2 · Last Updated: 2026-12-26 · Status: 🔴 DA REVISIONARE
+Version: 0.2 · Last Updated: 2026-12-26
 
 Measures one stream transfer over `unix://` and `wss://` through the public
 API, to compare revisions of `kbus` on the same machine. It states numbers,
@@ -13,7 +13,7 @@ are apart over the repeats of one run on one runner.
 |---|---|---|
 | `control` | `3c911f093a7ba1475c32c4563ae6d95f30f1a152` (main, 0.2.0) | one `credit` with `n: 1` per consumed message, before the message is handed over |
 | `half` | `da1940b92ae39c59b0c24c10d112b9e56b95a115` | batched, threshold half the window, deferred task |
-| `quarter` | the pushed commit | batched, threshold a quarter of the window, deferred task |
+| `quarter` | `d87df48e820efa273c078b0953afc383ac1d6975` | batched, threshold a quarter of the window, deferred task |
 
 Batched schedule (`half` and `quarter`, `src/kbus/core/stream.py`):
 
@@ -127,7 +127,7 @@ Python, kbus and websockets.
 
 ## In GitHub Actions
 
-`.github/workflows/bench-streams.yml` runs on pushes to
+The [isolated benchmark](https://github.com/kajenn-org/kajenn-kbus/actions/runs/51952355860) runs on pushes to
 `perf/kbus-python-streams` only, on a GitHub-hosted `ubuntu-latest`, with
 `contents: read` and no secrets. It installs the three revisions in three
 virtual environments. Then it runs the tests (criterion 1) and the

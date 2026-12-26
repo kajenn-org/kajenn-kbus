@@ -43,6 +43,26 @@ jobs:
       - name: Build package
         run: python -m build
 
+      - name: Verify the release wheel before publication
+        run: |
+          set -euo pipefail
+          wheels=(dist/*.whl)
+          test "${#wheels[@]}" -eq 1
+          python -m pip install "${wheels[0]}[test]" twine
+          python -m twine check dist/*
+          python -m pip check
+          python -I - <<'PYTHON'
+          import os
+          import kbus
+          from importlib.metadata import version
+          assert "site-packages" in kbus.__file__
+          assert version("kajenn-kbus") == kbus.__version__
+          if os.environ["GITHUB_REF_TYPE"] == "tag":
+              assert "v" + kbus.__version__ == os.environ["GITHUB_REF_NAME"]
+          PYTHON
+          python -m pytest tests/ -q
+          sha256sum dist/*
+
       - name: Upload distribution artifacts
         uses: actions/upload-artifact@v4
         with:

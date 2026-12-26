@@ -6,6 +6,8 @@ All notable changes to kajenn-kbus are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-12-26
+
 ### Changed
 
 - A stream gives back the credit for consumed messages in batches. One
