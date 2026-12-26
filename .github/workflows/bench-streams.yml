@@ -1,0 +1,170 @@
+name: Stream benchmark
+
+# Isolated trial: runs only on pushes to the perf branch, reads the repository,
+# uses no secrets, publishes nothing but a short-lived artifact.
+"on":
+  push:
+    branches: ['perf/kbus-python-streams']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-streams
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bench:
+    name: Streams, baseline vs candidate on one runner (unix, wss)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BASELINE_SHA: 3c911f093a7ba1475c32c4563ae6d95f30f1a152
+      REPEATS: '5'
+      MESSAGES: '10000'
+      PAYLOADS: '64 16384'
+      WINDOW: '32'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - name: Start clock and disk record
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          echo "job_start_epoch=$(date +%s)" > "$RUNNER_TEMP/bench/timings.txt"
+          echo "start $(df -B1 --output=used / | tail -1)" > "$RUNNER_TEMP/bench/disk-used-bytes.txt"
+
+      - name: Check out the candidate
+        uses: actions/checkout@v7
+        with:
+          path: candidate
+          persist-credentials: false
+
+      - name: Check out the baseline
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BASELINE_SHA }}
+          path: baseline
+          persist-credentials: false
+
+      - name: Set up the latest stable Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+          check-latest: true
+
+      - name: Install each revision in its own virtual environment
+        run: |
+          s=$(date +%s)
+          for label in candidate baseline; do
+            python -m venv "$RUNNER_TEMP/venv-$label"
+            "$RUNNER_TEMP/venv-$label/bin/python" -m pip install --upgrade pip
+            # trustme named explicitly: benchmarks/streams.py needs it for wss://
+            # whatever the test extra of the revision lists.
+            "$RUNNER_TEMP/venv-$label/bin/python" -m pip install "./$label[test]" trustme
+          done
+          echo "install_s=$(( $(date +%s) - s ))" >> "$RUNNER_TEMP/bench/timings.txt"
+          echo "installed $(df -B1 --output=used / | tail -1)" >> "$RUNNER_TEMP/bench/disk-used-bytes.txt"
+
+      - name: Record effective versions
+        run: |
+          out="$RUNNER_TEMP/bench"
+          {
+            echo "runner_image=${ImageOS:-unknown} ${ImageVersion:-unknown}"
+            echo "os=$(. /etc/os-release && echo "$PRETTY_NAME")"
+            echo "kernel=$(uname -r)"
+            echo "cpus=$(nproc)"
+            echo "cpu_model=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)"
+            echo "memory=$(free -b | awk '/^Mem:/ {print $2}') bytes"
+            echo "python=$(python --version 2>&1)"
+            echo "candidate_sha=$(git -C candidate rev-parse HEAD)"
+            echo "baseline_sha=$(git -C baseline rev-parse HEAD)"
+            for label in candidate baseline; do
+              echo "kbus_$label=$("$RUNNER_TEMP/venv-$label/bin/python" -I -c 'import kbus; print(kbus.__version__, kbus.__file__)')"
+            done
+          } > "$out/environment.txt"
+          for label in candidate baseline; do
+            "$RUNNER_TEMP/venv-$label/bin/python" -m pip freeze > "$out/pip-freeze-$label.txt"
+          done
+          cat "$out/environment.txt"
+
+      - name: Library tests on the candidate
+        working-directory: candidate
+        run: |
+          s=$(date +%s)
+          "$RUNNER_TEMP/venv-candidate/bin/python" -m pytest tests/ -p no:cacheprovider \
+            --junitxml="$RUNNER_TEMP/bench/pytest-candidate.xml" 2>&1 \
+            | tee "$RUNNER_TEMP/bench/pytest-candidate.txt"
+          echo "pytest_candidate_s=$(( $(date +%s) - s ))" >> "$RUNNER_TEMP/bench/timings.txt"
+
+      # The candidate's suite against the baseline library: every contract test,
+      # old and new, must pass there too. Only the implementation test of the
+      # batched credit schedule is left out: it pins the candidate.
+      - name: Contract tests on the baseline
+        working-directory: candidate
+        run: |
+          s=$(date +%s)
+          "$RUNNER_TEMP/venv-baseline/bin/python" -m pytest tests/ -p no:cacheprovider --no-cov \
+            --ignore=tests/core/test_core_credit.py \
+            --junitxml="$RUNNER_TEMP/bench/pytest-baseline.xml" 2>&1 \
+            | tee "$RUNNER_TEMP/bench/pytest-baseline.txt"
+          echo "pytest_baseline_s=$(( $(date +%s) - s ))" >> "$RUNNER_TEMP/bench/timings.txt"
+
+      # Same runner, same script, separate processes; the order of the two
+      # revisions alternates at each repeat to spread drift over both.
+      - name: Benchmark, interleaved
+        run: |
+          out="$RUNNER_TEMP/bench"
+          s=$(date +%s)
+          for repeat in $(seq 1 "$REPEATS"); do
+            if (( repeat % 2 )); then order="baseline candidate"; else order="candidate baseline"; fi
+            for payload in $PAYLOADS; do
+              for transport in unix wss; do
+                for scenario in fast burst; do
+                  for label in $order; do
+                    "$RUNNER_TEMP/venv-$label/bin/python" -I candidate/benchmarks/streams.py \
+                      --transport "$transport" --scenario "$scenario" --payload "$payload" \
+                      --messages "$MESSAGES" --window "$WINDOW" --label "$label" \
+                      --revision "$(git -C "$label" rev-parse HEAD)" --repeat "$repeat" \
+                      --out "$out/samples.jsonl" 2>> "$out/bench-stderr.txt"
+                  done
+                done
+              done
+            done
+          done
+          echo "benchmark_s=$(( $(date +%s) - s ))" >> "$out/timings.txt"
+          echo "benchmarked $(df -B1 --output=used / | tail -1)" >> "$out/disk-used-bytes.txt"
+
+      - name: Summarize
+        run: |
+          out="$RUNNER_TEMP/bench"
+          python -I candidate/benchmarks/summarize.py "$out/samples.jsonl" > "$out/summary.md"
+          {
+            echo "## Stream benchmark (raw numbers, no verdict)"
+            cat "$out/environment.txt" | sed 's/^/    /'
+            cat "$out/summary.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record totals and space
+        if: always()
+        run: |
+          out="$RUNNER_TEMP/bench"
+          echo "end $(df -B1 --output=used / | tail -1)" >> "$out/disk-used-bytes.txt"
+          start=$(grep -m1 '^job_start_epoch=' "$out/timings.txt" | cut -d= -f2)
+          echo "job_total_s=$(( $(date +%s) - start ))" >> "$out/timings.txt"
+          du -sb "$GITHUB_WORKSPACE" "$RUNNER_TEMP"/venv-* > "$out/space-bytes.txt" 2>&1 || true
+          peak=$(awk '{print $2}' "$out/disk-used-bytes.txt" | sort -n | tail -1)
+          first=$(awk 'NR==1 {print $2}' "$out/disk-used-bytes.txt")
+          echo "disk_growth_peak_bytes=$(( peak - first ))" >> "$out/space-bytes.txt"
+          cat "$out/timings.txt" "$out/space-bytes.txt"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-streams-${{ github.sha }}
+          path: ${{ runner.temp }}/bench/
+          retention-days: 7
+          if-no-files-found: warn
