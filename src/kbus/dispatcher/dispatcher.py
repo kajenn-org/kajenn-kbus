@@ -16,6 +16,7 @@
 import asyncio
 import contextlib
 import copy
+import inspect
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -43,6 +44,9 @@ class Dispatcher:
     Every other message carries a route whose first segment names the
     destination member, or ``instance:route`` for a member of the application
     at the other end of a link.
+
+    Every admitted connection has an identifier that is never used again. It
+    tells two successive connections of the same name apart.
     """
 
     def __init__(self, secrets: dict[str, str], *, limits: Limits | None = None) -> None:
@@ -57,7 +61,7 @@ class Dispatcher:
         # Closes started by a member's goodbye: close() awaits them, never cancels them.
         self._closing = Tasks()
         self._message_hooks: list[Callable[[dict], Awaitable[None]]] = []
-        self._disconnect_hooks: list[Callable[[str, Exception | None], Awaitable[None]]] = []
+        self._disconnect_hooks: list[Callable[..., Awaitable[None]]] = []
 
     def on_message(self, hook: Callable[[dict], Awaitable[None]]) -> Callable[[dict], Awaitable[None]]:
         """Register ``hook``, awaited with a copy of each message's metadata before routing.
@@ -67,14 +71,35 @@ class Dispatcher:
         self._message_hooks.append(hook)
         return hook
 
-    def on_disconnect(
-        self, hook: Callable[[str, Exception | None], Awaitable[None]]
-    ) -> Callable[[str, Exception | None], Awaitable[None]]:
+    def on_disconnect(self, hook: Callable[..., Awaitable[None]]) -> Callable[..., Awaitable[None]]:
         """Register ``hook``, awaited with the name and the close reason of each
         admitted member that disconnects; the reason is ``None`` for an orderly
-        close. Usable as a decorator."""
+        close. A hook with a parameter named ``connection_id`` also gets the
+        identifier of the connection that ended: a new connection of the same
+        name can be admitted before the hook runs. Usable as a decorator."""
         self._disconnect_hooks.append(hook)
         return hook
+
+    def connection_id(self, name: str) -> str | None:
+        """The identifier of the connection admitted as ``name`` now, or ``None``."""
+        connection = self._members.get(name)
+        return None if connection is None else connection.id
+
+    def disconnect(self, name: str, connection_id: str) -> bool:
+        """Expel the member ``name`` if its connection is still ``connection_id``.
+
+        Return False, and do nothing, when the name is free or belongs to
+        another connection. On True the name is already free, and the expelled
+        connection can no longer route a message. The connection itself closes
+        in the background: a member that does not answer delays its
+        ``on_disconnect`` hooks, not the caller and not a new connection.
+        """
+        connection = self._members.get(name)
+        if connection is None or connection.id != connection_id:
+            return False
+        del self._members[name]
+        self._closing.spawn(connection.close())
+        return True
 
     async def listen(self, address: str, *, ssl=None) -> str:
         """Accept members at ``address`` (``unix://``, ``ws://``, ``wss://`` with ``ssl``).
@@ -134,7 +159,7 @@ class Dispatcher:
             if "route" in meta:
                 if name is None or self._members.get(name) is not connection:
                     raise Rejected("not admitted")
-                await self.serve(name, message, second)
+                await self.serve(name, message, second, connection_id=connection.id)
             elif "hello" in meta:
                 self.admit(meta["hello"], meta["secret"], connection)
                 name = meta["hello"]
@@ -142,7 +167,8 @@ class Dispatcher:
             else:
                 if name is None:
                     raise Rejected("not admitted")
-                del self._members[name]
+                if self._members.get(name) is connection:
+                    del self._members[name]
                 self._closing.spawn(connection.close())
 
         async def watch() -> None:
@@ -153,7 +179,10 @@ class Dispatcher:
             if self._members.get(name) is connection:
                 del self._members[name]
             for hook in self._disconnect_hooks:
-                await hook(name, reason)
+                if "connection_id" in inspect.signature(hook).parameters:
+                    await hook(name, reason, connection_id=connection.id)
+                else:
+                    await hook(name, reason)
 
         connection.handler = handler
         connection.grant_streams = False
@@ -167,16 +196,21 @@ class Dispatcher:
         self._members[name] = connection
 
     async def serve(
-        self, sender: str, message: Message, second: Any, *, over_link: bool = False
+        self, sender: str, message: Message, second: Any, *,
+        connection_id: str | None = None, over_link: bool = False
     ) -> None:
         """Run the hooks on a message from ``sender``, then route it.
 
-        A message that arrived over a link may not name an instance: one hop only.
+        ``connection_id`` is the connection of the member that sent it. A
+        message that arrived over a link has none, and may not name an
+        instance: one hop only.
         """
         if over_link and ":" in message.meta["route"]:
             raise Refused("route over a link cannot name an instance")
-        meta = {key: value for key, value in message.meta.items() if key != "id"}
+        meta = {key: value for key, value in message.meta.items() if key not in ("id", "connection_id")}
         meta["from"] = sender
+        if connection_id is not None:
+            meta["connection_id"] = connection_id
         meta["via"] = []
         for hook in self._message_hooks:
             await hook(copy.deepcopy(meta))
@@ -190,7 +224,8 @@ class Dispatcher:
     ) -> None:
         """Forward ``message`` (carrying ``kind``, ``route``, ``from``, ``via``) to its member.
 
-        Across a link ``from`` and ``via`` stay behind: the other side sets its own.
+        Across a link ``from``, ``connection_id`` and ``via`` stay behind: the
+        other side sets its own.
         ``on_reply`` sees the reply to a call before it goes back through ``second``.
         """
         meta = dict(message.meta)
@@ -216,10 +251,13 @@ class Dispatcher:
 
 
     def target(self, meta: dict[str, Any]) -> Connection:
-        """The connection to forward to, rewriting ``route`` (and dropping from/via across a link)."""
+        """The connection to forward to, rewriting ``route``.
+
+        Across a link the keys that identify the sender are dropped."""
         instance, sep, route = meta["route"].partition(":")
         if sep:
             del meta["from"], meta["via"]
+            meta.pop("connection_id", None)
             meta["route"] = route
             return self.instance(instance)
         head, _, meta["route"] = meta["route"].partition(".")
