@@ -6,6 +6,22 @@ All notable changes to kajenn-kbus are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- A stream gives back the credit for consumed messages in batches. One
+  `credit` message goes out when the inbox runs empty, or when a quarter of
+  `stream_window` (at least one) is owed. Otherwise a task of the stream sends
+  what is owed as soon as the consumer yields to the event loop. The wire
+  format (v1), the API and the window bound are unchanged. A peer on 0.2.0
+  works with this version in both directions. With a `stream_window` below 8
+  every message is credited at once, as before. Measurements and evaluation
+  criterion: `benchmarks/README.md`.
+
+### Added
+
+- `benchmarks/`: a stream benchmark over `unix://` and `wss://` through the
+  public API, and a summary comparing revisions measured on one machine.
+
 ## [0.2.0] — 2026-12-25
 
 ### Changed

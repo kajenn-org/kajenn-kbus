@@ -2,6 +2,11 @@ name: Stream benchmark
 
 # Isolated trial: runs only on pushes to the perf branch, reads the repository,
 # uses no secrets, publishes nothing but a short-lived artifact.
+#
+# Three revisions on one runner, one benchmark script (the candidate's):
+#   control  3c911f0  main, kajenn-kbus 0.2.0, one credit per message
+#   half     da1940b  credits batched at half the window
+#   quarter  this push, credits batched at a quarter of the window
 "on":
   push:
     branches: ['perf/kbus-python-streams']
@@ -19,12 +24,15 @@ defaults:
 
 jobs:
   bench:
-    name: Streams, baseline vs candidate on one runner (unix, wss)
+    name: Streams, control vs half vs quarter on one runner (unix, wss)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
-      BASELINE_SHA: 3c911f093a7ba1475c32c4563ae6d95f30f1a152
-      REPEATS: '5'
+      CONTROL_SHA: 3c911f093a7ba1475c32c4563ae6d95f30f1a152
+      HALF_SHA: da1940b92ae39c59b0c24c10d112b9e56b95a115
+      LABELS: 'control half quarter'
+      # A multiple of 6: every order of the three revisions runs equally often.
+      REPEATS: '6'
       MESSAGES: '10000'
       PAYLOADS: '64 16384'
       WINDOW: '32'
@@ -36,17 +44,24 @@ jobs:
           echo "job_start_epoch=$(date +%s)" > "$RUNNER_TEMP/bench/timings.txt"
           echo "start $(df -B1 --output=used / | tail -1)" > "$RUNNER_TEMP/bench/disk-used-bytes.txt"
 
-      - name: Check out the candidate
+      - name: Check out the candidate (quarter)
         uses: actions/checkout@v7
         with:
-          path: candidate
+          path: quarter
           persist-credentials: false
 
-      - name: Check out the baseline
+      - name: Check out the control
         uses: actions/checkout@v7
         with:
-          ref: ${{ env.BASELINE_SHA }}
-          path: baseline
+          ref: ${{ env.CONTROL_SHA }}
+          path: control
+          persist-credentials: false
+
+      - name: Check out the half-window revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.HALF_SHA }}
+          path: half
           persist-credentials: false
 
       - name: Set up the latest stable Python
@@ -58,7 +73,7 @@ jobs:
       - name: Install each revision in its own virtual environment
         run: |
           s=$(date +%s)
-          for label in candidate baseline; do
+          for label in $LABELS; do
             python -m venv "$RUNNER_TEMP/venv-$label"
             "$RUNNER_TEMP/venv-$label/bin/python" -m pip install --upgrade pip
             # trustme named explicitly: benchmarks/streams.py needs it for wss://
@@ -79,52 +94,85 @@ jobs:
             echo "cpu_model=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)"
             echo "memory=$(free -b | awk '/^Mem:/ {print $2}') bytes"
             echo "python=$(python --version 2>&1)"
-            echo "candidate_sha=$(git -C candidate rev-parse HEAD)"
-            echo "baseline_sha=$(git -C baseline rev-parse HEAD)"
-            for label in candidate baseline; do
+            for label in $LABELS; do
+              echo "${label}_sha=$(git -C "$label" rev-parse HEAD)"
               echo "kbus_$label=$("$RUNNER_TEMP/venv-$label/bin/python" -I -c 'import kbus; print(kbus.__version__, kbus.__file__)')"
             done
           } > "$out/environment.txt"
-          for label in candidate baseline; do
+          for label in $LABELS; do
             "$RUNNER_TEMP/venv-$label/bin/python" -m pip freeze > "$out/pip-freeze-$label.txt"
           done
           cat "$out/environment.txt"
 
       - name: Library tests on the candidate
-        working-directory: candidate
+        working-directory: quarter
         run: |
           s=$(date +%s)
-          "$RUNNER_TEMP/venv-candidate/bin/python" -m pytest tests/ -p no:cacheprovider \
-            --junitxml="$RUNNER_TEMP/bench/pytest-candidate.xml" 2>&1 \
-            | tee "$RUNNER_TEMP/bench/pytest-candidate.txt"
-          echo "pytest_candidate_s=$(( $(date +%s) - s ))" >> "$RUNNER_TEMP/bench/timings.txt"
+          "$RUNNER_TEMP/venv-quarter/bin/python" -m pytest tests/ -p no:cacheprovider \
+            --junitxml="$RUNNER_TEMP/bench/pytest-quarter.xml" 2>&1 \
+            | tee "$RUNNER_TEMP/bench/pytest-quarter.txt"
+          echo "pytest_quarter_s=$(( $(date +%s) - s ))" >> "$RUNNER_TEMP/bench/timings.txt"
 
-      # The candidate's suite against the baseline library: every contract test,
-      # old and new, must pass there too. Only the implementation test of the
-      # batched credit schedule is left out: it pins the candidate.
-      - name: Contract tests on the baseline
-        working-directory: candidate
+      # The candidate's suite against the control and half libraries: every
+      # contract test, old and new, must pass there too. Only the
+      # implementation tests of the credit schedule are left out: they pin
+      # the candidate.
+      - name: Contract tests on the control and half revisions
+        working-directory: quarter
         run: |
-          s=$(date +%s)
-          "$RUNNER_TEMP/venv-baseline/bin/python" -m pytest tests/ -p no:cacheprovider --no-cov \
-            --ignore=tests/core/test_core_credit.py \
-            --junitxml="$RUNNER_TEMP/bench/pytest-baseline.xml" 2>&1 \
-            | tee "$RUNNER_TEMP/bench/pytest-baseline.txt"
-          echo "pytest_baseline_s=$(( $(date +%s) - s ))" >> "$RUNNER_TEMP/bench/timings.txt"
+          for label in control half; do
+            s=$(date +%s)
+            "$RUNNER_TEMP/venv-$label/bin/python" -m pytest tests/ -p no:cacheprovider --no-cov \
+              --ignore=tests/core/test_core_credit.py \
+              --junitxml="$RUNNER_TEMP/bench/pytest-$label.xml" 2>&1 \
+              | tee "$RUNNER_TEMP/bench/pytest-$label.txt"
+            echo "pytest_${label}_s=$(( $(date +%s) - s ))" >> "$RUNNER_TEMP/bench/timings.txt"
+          done
 
-      # Same runner, same script, separate processes; the order of the two
-      # revisions alternates at each repeat to spread drift over both.
-      - name: Benchmark, interleaved
+      # Wire v1 across revisions: control (0.2.0) and the candidate in two
+      # processes, each side serving once, over unix and ws.
+      - name: Cross-revision streams, control and candidate
         run: |
           out="$RUNNER_TEMP/bench"
+          ready="$RUNNER_TEMP/interop-ready"
+          for transport in unix ws; do
+            for pair in "control quarter" "quarter control"; do
+              read -r server client <<< "$pair"
+              rm -f "$ready" "$RUNNER_TEMP/interop.sock"
+              if [ "$transport" = unix ]; then
+                address="unix://$RUNNER_TEMP/interop.sock"
+              else
+                address="ws://127.0.0.1:0/interop"
+              fi
+              "$RUNNER_TEMP/venv-$server/bin/python" -I quarter/benchmarks/interop.py \
+                --role serve --address "$address" --ready "$ready" &
+              pid=$!
+              for _ in $(seq 1 100); do [ -s "$ready" ] && break; sleep 0.1; done
+              test -s "$ready"
+              "$RUNNER_TEMP/venv-$client/bin/python" -I quarter/benchmarks/interop.py \
+                --role open --address "$(cat "$ready")"
+              wait "$pid"
+              echo "$transport server=$server client=$client ok" | tee -a "$out/interop.txt"
+            done
+          done
+
+      # Same runner, same script, separate processes. Repeat r uses order
+      # r mod 6 of the six orders of the three revisions, so each revision
+      # runs first, second and third equally often.
+      - name: Benchmark, balanced order
+        run: |
+          out="$RUNNER_TEMP/bench"
+          orders=("control half quarter" "half quarter control" "quarter control half"
+                  "quarter half control" "control quarter half" "half control quarter")
           s=$(date +%s)
           for repeat in $(seq 1 "$REPEATS"); do
-            if (( repeat % 2 )); then order="baseline candidate"; else order="candidate baseline"; fi
+            order="${orders[$(( (repeat - 1) % 6 ))]}"
+            echo "repeat $repeat: $order" >> "$out/orders.txt"
             for payload in $PAYLOADS; do
               for transport in unix wss; do
                 for scenario in fast burst; do
                   for label in $order; do
-                    "$RUNNER_TEMP/venv-$label/bin/python" -I candidate/benchmarks/streams.py \
+                    "$RUNNER_TEMP/venv-$label/bin/python" -I quarter/benchmarks/streams.py \
                       --transport "$transport" --scenario "$scenario" --payload "$payload" \
                       --messages "$MESSAGES" --window "$WINDOW" --label "$label" \
                       --revision "$(git -C "$label" rev-parse HEAD)" --repeat "$repeat" \
@@ -140,10 +188,12 @@ jobs:
       - name: Summarize
         run: |
           out="$RUNNER_TEMP/bench"
-          python -I candidate/benchmarks/summarize.py "$out/samples.jsonl" > "$out/summary.md"
+          python -I quarter/benchmarks/summarize.py "$out/samples.jsonl" \
+            --compare quarter:control --compare quarter:half --compare half:control \
+            > "$out/summary.md"
           {
             echo "## Stream benchmark (raw numbers, no verdict)"
-            cat "$out/environment.txt" | sed 's/^/    /'
+            sed 's/^/    /' "$out/environment.txt"
             cat "$out/summary.md"
           } >> "$GITHUB_STEP_SUMMARY"
 

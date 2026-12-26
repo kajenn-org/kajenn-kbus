@@ -8,6 +8,8 @@ rewritten with it. The peer encodes frames by hand from the wire v1 layout
 """
 
 import asyncio
+import contextlib
+import gc
 import json
 import struct
 
@@ -40,8 +42,10 @@ class RawPeer:
         return meta, payload
 
     async def close(self):
+        """Close; a socket the other side has already dropped closes as well."""
         self.writer.close()
-        await self.writer.wait_closed()
+        with contextlib.suppress(ConnectionError):
+            await self.writer.wait_closed()
 
 
 async def serve_raw(tmp_path, limits, handler):
@@ -151,6 +155,50 @@ async def test_cancelling_the_consumer_keeps_the_credit_it_owes(tmp_path):
             {"id": "s1", "kind": "credit", "n": 1}, b""
         )
     finally:
+        await peer.close()
+        await connection.close()
+        await listener.close()
+
+
+async def test_a_pending_credit_task_ends_quietly_when_the_transport_drops(tmp_path):
+    loop = asyncio.get_running_loop()
+    reported = []
+    loop.set_exception_handler(lambda loop, context: reported.append(context))
+    window_queued = asyncio.Event()
+    dropped = asyncio.Event()
+    seen = {}
+
+    async def handler(message, second):
+        if message.meta["kind"] == "call":
+            window_queued.set()
+            await second.send(kbus.Message())
+            return
+        await window_queued.wait()
+        await anext(aiter(second))
+        # No suspension since the message was taken: the task is still pending.
+        seen["task"] = second._credit_task
+        seen["pending"] = not second._credit_task.done()
+        connection.transport.abort()
+        dropped.set()
+        await asyncio.Event().wait()
+
+    listener, connection, peer = await serve_raw(tmp_path, kbus.Limits(stream_window=8), handler)
+    try:
+        await fill_window(peer, 8)
+        await peer.send({"id": "c1", "kind": "call"})
+        assert (await asyncio.wait_for(peer.receive(), 5))[0]["kind"] == "reply"
+        await asyncio.wait_for(dropped.wait(), 5)
+        assert seen["pending"]
+        assert await asyncio.wait_for(seen["task"], 2) is None
+        assert not seen["task"].cancelled()
+        with pytest.raises((asyncio.IncompleteReadError, ConnectionResetError)):
+            await asyncio.wait_for(peer.receive(), 2)
+        await asyncio.wait_for(connection.wait_closed(), 5)
+        gc.collect()
+        await asyncio.sleep(0)
+        assert reported == []
+    finally:
+        loop.set_exception_handler(None)
         await peer.close()
         await connection.close()
         await listener.close()
