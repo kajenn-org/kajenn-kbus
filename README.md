@@ -379,6 +379,9 @@ limits = kbus.Limits(
     max_pending=1024,          # calls in flight per connection
     stream_window=32,          # messages in flight per stream
     write_buffer=4 * 2**20,    # transport write buffer, bytes
+    ping_interval=20,          # WebSocket: time between two pings, seconds
+    ping_timeout=20,           # WebSocket: wait for the answer to a ping, seconds
+    close_timeout=10,          # WebSocket: wait for the peer at close, seconds
 )
 ```
 
@@ -391,6 +394,16 @@ A limit applies to the side that sets it: a sender does not send what exceeds
 its own limits, a receiver rejects what exceeds its own. When the two sides
 differ, the stricter one wins, with an explicit error on the side that
 detects it.
+
+`ping_interval`, `ping_timeout` and `close_timeout` apply to `ws://` and
+`wss://` only. A unix socket and the in-process pipe do not use them. Each value
+must be a positive finite number. Any other value raises `ValueError`.
+
+These three times set how long a peer that does not answer stays connected, and
+how long its name stays in use. The longest time is their sum: 50 seconds with
+the defaults. A short `ping_timeout` also disconnects a live process that blocks
+its event loop for longer than that time. It has the same effect on a slow
+network, when one large frame delays the ping or its answer.
 
 Link reconnection has its own parameters, on `Link`:
 

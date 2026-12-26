@@ -166,6 +166,9 @@ def ws_options(limits: Limits, ssl: ssl_module.SSLContext | None) -> dict[str, A
         "compression": None,
         "max_size": HEADER.size + limits.max_frame + limits.max_meta,
         "write_limit": limits.write_buffer,
+        "ping_interval": limits.ping_interval,
+        "ping_timeout": limits.ping_timeout,
+        "close_timeout": limits.close_timeout,
     }
     if ssl is not None:
         options["ssl"] = ssl
