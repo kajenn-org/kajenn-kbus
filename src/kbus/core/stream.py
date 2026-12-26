@@ -30,6 +30,13 @@ class Stream:
     Flow control is credit-based: each side grants its ``stream_window`` at
     open and one credit for each message the application consumes. A sender
     keeps at most the smaller of the two windows in flight.
+
+    Credits for consumed messages travel together in one ``credit`` message.
+    The consumer sends it itself when the inbox runs empty or when a quarter
+    of the window (at least one) is owed. Otherwise a task of the stream sends what
+    is owed as soon as the consumer yields to the event loop, whatever the
+    consumer waits for next. No credit is held past that point. Nothing is
+    sent once the stream is finished or the peer has closed its direction.
     """
 
     def __init__(self, connection: Any, id: str) -> None:
@@ -37,6 +44,9 @@ class Stream:
         self.id = id
         self._inbox: asyncio.Queue[Message | Exception | None] = asyncio.Queue()
         self._credit = 0
+        self._credit_owed = 0
+        self._credit_batch = max(1, connection.limits.stream_window // 4)
+        self._credit_task: asyncio.Task[None] | None = None
         self._granted = False
         self._wake = asyncio.Event()
         self._answered = asyncio.Event()
@@ -108,9 +118,27 @@ class Stream:
             self._ended = True
             raise StopAsyncIteration
         if not self.finished and not self._peer_closed:
-            await self.write("credit", {"n": 1}, b"")
+            self._credit_owed += 1
+            if self._inbox.empty() or self._credit_owed >= self._credit_batch:
+                n, self._credit_owed = self._credit_owed, 0
+                await self.write("credit", {"n": n}, b"")
+            elif self._credit_task is None or self._credit_task.done():
+                self._credit_task = asyncio.get_running_loop().create_task(
+                    self._send_owed_credit()
+                )
         meta = {key: value for key, value in item.meta.items() if key not in KBUS_KEYS}
         return make_message(meta, item.payload)
+
+    async def _send_owed_credit(self) -> None:
+        """Send what is owed, again after each write, until nothing is owed.
+
+        Runs in its own task, so a cancelled consumer loses no credit. Each
+        credit taken here leaves ``_credit_owed`` before the write: none is
+        sent twice. A connection that drops ends it quietly."""
+        with contextlib.suppress(LinkLost):
+            while self._credit_owed and not self.finished and not self._peer_closed:
+                n, self._credit_owed = self._credit_owed, 0
+                await self.write("credit", {"n": n}, b"")
 
     async def grant(self) -> None:
         """Grant the peer this side's window, once, at open."""
