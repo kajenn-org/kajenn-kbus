@@ -13,8 +13,8 @@ Baseline `3c911f093a7ba1475c32c4563ae6d95f30f1a152` (main) sends one `credit`
 message with `n: 1` for every message the application consumes, before handing
 the message over. The candidate gathers them:
 
-- the consumer sends what is owed itself when the inbox runs empty or when half
-  the window (at least one) is owed;
+- the consumer sends what is owed itself when the inbox runs empty or when a
+  quarter of the window (at least one) is owed;
 - otherwise a task of the stream sends it as soon as the consumer yields to the
   event loop, whatever the consumer waits for next. The task repeats after each
   write until nothing is owed.
@@ -23,6 +23,37 @@ Credits are gathered only while the consumer takes queued messages without
 yielding. A consumer that awaits anything between two messages gives the
 credit back on the next event-loop turn, about as early as the baseline. Which
 workloads gather enough to matter is a question for the measurements.
+
+### Threshold: from half to a quarter of the window
+
+Run 51950019360 (commit `da1940b`, threshold half the window, 5 repeats, 80
+samples) measured 7 configurations ahead of the baseline. One was behind with
+min-max ranges apart: `wss`, `burst`, payload 64, window 32, pause 1 ms. That
+configuration went from 17573 to 15206 msg/s (medians), while CPU per message
+went down from 56.8 to 33.6 µs.
+
+Hypothesis, not verified: both ends share one event loop. A write to a
+WebSocket can suspend the writer; a write to a unix socket that is not full
+does not. With the baseline, each `credit` the consumer writes on `wss` can
+hand the loop to the sender, which then refills the window while the backlog
+is drained. With half the window as threshold, the consumer drains 16 queued
+messages without writing, so without suspending, and the sender stays idle
+meanwhile. Less CPU but less overlap, hence fewer messages per second. On
+`unix` the baseline's writes do not suspend either, so neither threshold
+changes the overlap there.
+
+Variant under measurement: a quarter of the window (8 for the default 32,
+`max(1, stream_window // 4)`). The consumer writes, and so may suspend, every
+8 queued messages instead of 16. The cost is twice the `credit` frames on a
+backlog compared with half the window, and still a quarter of the baseline's.
+Windows below 8 give a threshold of 1: every message is credited at once, as
+in the baseline, and the deferred task is never needed.
+
+Limit: if the hypothesis is wrong, the quarter changes the frame count but not
+the regression. The next run decides. A threshold is kept only if `wss burst
+64` is no longer behind the baseline with ranges apart, and the other
+configurations do not fall behind. Otherwise the candidate goes back to half
+the window, or the change is dropped: that is the owner's decision.
 
 Wire v1 is unchanged: `credit` with any `n >= 1` is what `Stream.receive`
 already accepts. No public name changes.
@@ -51,7 +82,8 @@ transport is closed its write fails with `LinkLost` and it ends.
   `tests/dispatcher/test_stream_relay_flow.py` (inproc, unix, ws).
 - Implementation tests, candidate only: `tests/core/test_core_credit.py`, a
   hand-written wire v1 peer on a unix socket. They check batched credits
-  (`n: 4` twice for a backlog of 8 with window 8), the deferred credit of a
+  (for a full backlog: windows 2 and 4 credit each message, 8 → `n: 2`, 16 →
+  `n: 4`, 32 → `n: 8`), the deferred credit of a
   waiting or cancelled consumer, no credit after an abort, and a sender that
   honours a peer crediting one message at a time.
 

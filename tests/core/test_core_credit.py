@@ -1,7 +1,8 @@
 """Credit messages on the wire, seen by a raw wire v1 peer over a unix socket.
 
 Implementation tests: they pin the credit schedule of ``Stream`` (batched,
-flushed when the inbox runs empty or half the window is owed) and are
+flushed when the inbox runs empty or a quarter of the window, at least one,
+is owed; otherwise sent by the stream's task) and are
 rewritten with it. The peer encodes frames by hand from the wire v1 layout
 (``!4sBII`` header, compact JSON meta, payload), independently of kbus.
 """
@@ -9,6 +10,8 @@ rewritten with it. The peer encodes frames by hand from the wire v1 layout
 import asyncio
 import json
 import struct
+
+import pytest
 
 import kbus
 
@@ -50,7 +53,8 @@ async def serve_raw(tmp_path, limits, handler):
     return listener, connection, RawPeer(reader, writer)
 
 
-async def test_backlog_is_credited_in_batches_of_half_the_window(tmp_path):
+@pytest.mark.parametrize("window, batch", [(2, 1), (4, 1), (8, 2), (16, 4), (32, 8)])
+async def test_backlog_is_credited_in_batches_of_a_quarter_of_the_window(tmp_path, window, batch):
     release = asyncio.Event()
     consumed = []
 
@@ -60,22 +64,23 @@ async def test_backlog_is_credited_in_batches_of_half_the_window(tmp_path):
             consumed.append(incoming.payload)
         await stream.close()
 
-    listener, connection, peer = await serve_raw(tmp_path, kbus.Limits(stream_window=8), handler)
+    limits = kbus.Limits(stream_window=window)
+    listener, connection, peer = await serve_raw(tmp_path, limits, handler)
     try:
         await peer.send({"id": "s1", "kind": "open"})
-        assert await peer.receive() == ({"id": "s1", "kind": "credit", "n": 8}, b"")
-        await peer.send({"id": "s1", "kind": "credit", "n": 8})
-        for i in range(8):
+        assert await peer.receive() == ({"id": "s1", "kind": "credit", "n": window}, b"")
+        await peer.send({"id": "s1", "kind": "credit", "n": window})
+        for i in range(window):
             await peer.send({"id": "s1", "kind": "data"}, b"%d" % i)
         await asyncio.sleep(0.1)
         release.set()
         # The consumer drains the backlog without yielding (a non-empty queue
         # does not suspend), so the deferred task never sees credit owed.
-        credits = [await asyncio.wait_for(peer.receive(), 5) for _ in range(2)]
-        assert credits == [({"id": "s1", "kind": "credit", "n": 4}, b"")] * 2
+        credits = [await asyncio.wait_for(peer.receive(), 5) for _ in range(window // batch)]
+        assert credits == [({"id": "s1", "kind": "credit", "n": batch}, b"")] * (window // batch)
         await peer.send({"id": "s1", "kind": "close"})
         assert await asyncio.wait_for(peer.receive(), 5) == ({"id": "s1", "kind": "close"}, b"")
-        assert consumed == [b"%d" % i for i in range(8)]
+        assert consumed == [b"%d" % i for i in range(window)]
     finally:
         await peer.close()
         await connection.close()

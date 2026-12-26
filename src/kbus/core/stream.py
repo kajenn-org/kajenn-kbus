@@ -32,8 +32,8 @@ class Stream:
     keeps at most the smaller of the two windows in flight.
 
     Credits for consumed messages travel together in one ``credit`` message.
-    The consumer sends it itself when the inbox runs empty or when half the
-    window (at least one) is owed. Otherwise a task of the stream sends what
+    The consumer sends it itself when the inbox runs empty or when a quarter
+    of the window (at least one) is owed. Otherwise a task of the stream sends what
     is owed as soon as the consumer yields to the event loop, whatever the
     consumer waits for next. No credit is held past that point. Nothing is
     sent once the stream is finished or the peer has closed its direction.
@@ -45,7 +45,7 @@ class Stream:
         self._inbox: asyncio.Queue[Message | Exception | None] = asyncio.Queue()
         self._credit = 0
         self._credit_owed = 0
-        self._credit_batch = max(1, connection.limits.stream_window // 2)
+        self._credit_batch = max(1, connection.limits.stream_window // 4)
         self._credit_task: asyncio.Task[None] | None = None
         self._granted = False
         self._wake = asyncio.Event()

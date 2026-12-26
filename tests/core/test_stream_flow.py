@@ -68,7 +68,7 @@ async def test_slow_consumer_keeps_messages_in_flight_within_the_window(make_pai
     assert max(in_flight) > window // 2
 
 
-@pytest.mark.parametrize("window", [2, 4, 8])
+@pytest.mark.parametrize("window", [2, 4, 8, 16])
 async def test_consuming_one_message_of_a_full_window_lets_the_peer_send_again(make_pair, window):
     """The receiver takes one message out of a full window, then waits for the
     peer's next send without iterating again: the credit must reach the peer."""
